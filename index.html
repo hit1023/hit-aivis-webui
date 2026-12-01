@@ -243,6 +243,7 @@
   .bk-card.syncing { border-color:#f5b94a; }
   .bk-card.failed { border-color:var(--error); }
   .bk-card.disabled { opacity:.55; border-style:dashed; }
+  .bk-card.standby { border-style:dashed; }
   .bk-warn { color:#f5b94a; }
   .bk-stats { display:grid; grid-template-columns:repeat(3,1fr); gap:.4rem; text-align:center; }
   .bk-stats div { background:var(--bg); border-radius:8px; padding:.4rem .2rem; }
@@ -2576,20 +2577,21 @@ function bkRender(data) {
   grid.replaceChildren();
   list.forEach((b, i) => {
     const st0 = b.state || 'active';
-    const card = bkEl('div', 'bk-card' + (st0 !== 'active' ? ' ' + st0 : (b.ok ? '' : ' down')));
+    const card = bkEl('div', 'bk-card' + (st0 !== 'active' ? ' ' + st0 : (b.ok ? '' : ' down')) + (b.standby && st0 === 'active' ? ' standby' : ''));
     const head = bkEl('div', 'bk-head');
     head.append(bkEl('span', 'bk-dot ' + (b.ok ? 'ok' : 'ng')));
     const nm = bkEl('div');
     nm.append(bkEl('div', 'bk-name', (b.cloud ? 'Aivis Cloud' : `NODE ${String(b.index).padStart(2, '0')}`) + ''));
     if (b.master) nm.append(bkEl('div', 'bk-sub', 'MASTER · dictionary & model source'));
+    if (b.standby) nm.append(bkEl('div', 'bk-sub', 'STANDBY · 通常台が使えないときだけ使用'));
     if (!b.cloud) {
       const host = _bkNames[i] ? _bkNames[i].replace(/^https?:\/\//, '') : '';
       nm.append(bkEl('div', 'bk-sub', host || 'ADDR 非表示（管理トークンで表示）'));
     }
     head.append(nm);
     const pend = st0 === 'syncing' || st0 === 'failed';
-    const badge = bkEl('span', 'bk-badge', st0 === 'syncing' ? '同期中' : st0 === 'failed' ? '同期失敗' : st0 === 'disabled' ? '無効' : (b.ok ? '稼働中' : '応答なし'));
-    badge.style.color = st0 === 'syncing' ? '#f5b94a' : st0 === 'disabled' ? 'var(--text-muted)' : (b.ok && !pend) ? 'var(--success)' : 'var(--error)';
+    const badge = bkEl('span', 'bk-badge', st0 === 'syncing' ? '同期中' : st0 === 'failed' ? '同期失敗' : st0 === 'disabled' ? '無効' : (b.ok ? (b.standby ? '待機中' : '稼働中') : '応答なし'));
+    badge.style.color = st0 === 'syncing' ? '#f5b94a' : st0 === 'disabled' ? 'var(--text-muted)' : (b.ok && !pend) ? (b.standby ? '#6ab0f5' : 'var(--success)') : 'var(--error)';
     head.append(badge);
     card.append(head);
     if (pend) {
@@ -2765,7 +2767,7 @@ function backendsRender(data) {
       : b.state === 'syncing' ? `同期中 ・ モデル ${b.sync_done}/${b.sync_total}${b.sync_current ? '（' + b.sync_current + '）' : ''} ・ 辞書の単語 ${bkWordsText(b)}`
       : b.state === 'failed' ? `同期に失敗しました (${b.error || ''}) ・ モデル ${b.sync_done}/${b.sync_total} ・ 辞書の単語 ${bkWordsText(b)}`
       : disabled ? `無効化中（振り分けの対象外） ・ ${b.ok ? b.latency_ms + ' ms で応答' : '接続できません'}`
-      : b.ok ? `${b.latency_ms} ms ・ モデル ${b.loaded_models} 件ロード中`
+      : b.ok ? `${b.standby ? '待機台 ・ ' : ''}${b.latency_ms} ms ・ モデル ${b.loaded_models} 件ロード中`
       : `接続できません (${b.error || ''})`;
     row.append(dot, url, info);
     if (data.editable && !pend && !b.cloud) {
@@ -2782,6 +2784,14 @@ function backendsRender(data) {
         mb.onclick = () => backendsSetMaster(b.url);
         row.append(mb);
       }
+    }
+    if (data.editable && !pend && !b.cloud && !b.master && !disabled) {
+      const sb = document.createElement('button');
+      sb.className = 'btn-ghost';
+      sb.textContent = b.standby ? '通常台に戻す' : '待機台にする';
+      sb.title = b.standby ? '通常の振り分けの対象に戻します' : '通常台が使える間は使わず、通常台が全部使えないときだけ受け持ちます';
+      sb.onclick = () => backendsSetStandby(b.url, !b.standby);
+      row.append(sb);
     }
     if (data.editable && !pend && !b.cloud && !b.master) {
       const tg = document.createElement('button');
@@ -2813,6 +2823,15 @@ async function backendsSetEnabled(url, enabled) {
     backendsSay(!enabled ? '無効化しました（登録は残っています）'
       : a.state === 'syncing' ? `同期を開始しました（不足モデル ${a.missing_models} 件＋辞書）。完了すると元の位置で自動的に振り分けに戻ります。`
       : `有効化しました（辞書 ${a.synced_words || 0} 語を同期し、振り分けに戻りました）`, 'ok');
+    bkRefresh();
+  } catch (e) { backendsSay(`${e.message}`, 'error'); }
+}
+
+async function backendsSetStandby(url, standby) {
+  try {
+    const r = await backendsApi('PUT', '/backends/standby', { url, standby });
+    backendsRender(r);
+    backendsSay(standby ? '待機台にしました（通常台が使えないときだけ使われます）' : '通常台に戻しました', 'ok');
     bkRefresh();
   } catch (e) { backendsSay(`${e.message}`, 'error'); }
 }
