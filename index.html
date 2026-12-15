@@ -901,6 +901,7 @@
 
   /* インストールの順番待ち */
   .iq-head-right { display: flex; align-items: center; gap: 0.6rem; }
+  .iq-count { margin-left: 0.5rem; color: var(--accent); font-weight: 600; letter-spacing: 0; text-transform: none; }
   .iq-backend { font-size: 0.7rem; color: var(--text-muted); border: 1px solid var(--border); border-radius: 999px; padding: 0.1rem 0.55rem; }
   .iq-backend.rabbitmq { color: var(--success); border-color: rgba(111,220,140,0.3); }
   .iq-list { display: flex; flex-direction: column; gap: 0.5rem; }
@@ -910,6 +911,7 @@
     font-size: 0.82rem;
   }
   .iq-row.running { border-color: rgba(var(--accent-rgb),0.45); }
+  .iq-row.local { border-style: dashed; }
   .iq-pos { font-size: 0.75rem; color: var(--text-muted); white-space: nowrap; }
   .iq-row.running .iq-pos { color: var(--accent); font-weight: 600; }
   .iq-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
@@ -1693,7 +1695,7 @@
     <!-- インストールの順番待ち（ルーターの RabbitMQ キュー） -->
     <div class="card" id="installQueueCard" style="animation-delay:0.3s">
       <div class="vram-header">
-        <div class="card-title" style="margin-bottom:0">Install Queue</div>
+        <div class="card-title" style="margin-bottom:0">Install Queue <span class="iq-count" id="iqCount"></span></div>
         <div class="iq-head-right">
           <span class="iq-backend" id="iqBackend" title="順番待ちの仕組み"></span>
           <button class="refresh-btn" onclick="refreshInstallQueue()">
@@ -2512,7 +2514,7 @@ const _TABS = ['tts', 'dict', 'replacer', 'history', 'kana', 'reader', 'backends
   };
 })();
 
-const UI_VERSION = '2026-12-15 r32';
+const UI_VERSION = '2026-12-15 r33';
 document.getElementById('uiVer').textContent = 'UI ' + UI_VERSION;
 const _LS_FS = 'aivis_fs';
 function setFontSize(v, save = true) {
@@ -3984,12 +3986,14 @@ function uploadWithProgress(path, form, label = '') {
       if (!e.lengthComputable) { uploadSetBar('indeterminate'); return; }
       const pct = (e.loaded / e.total) * 100;
       uploadSetBar(pct);
+      _inst.sendPct = pct; renderInstallQueue();
       uploadShowStatus(`${label}アップロード中... ${Math.floor(pct)}%（${_fmtMB(e.loaded)} / ${_fmtMB(e.total)} MB）`, '');
     };
     xhr.upload.onload = () => {
       // 送り終わってから受付の返事が来るまで少し時間がかかることがある
       uploadSetBar(100);
       uploadShowStatus(`${label}アップロード完了。サーバーで受け付けています...`, '');
+      const cur = _inst.local.find(x => x.phase === 'sending'); if (cur) { cur.phase = 'accepting'; renderInstallQueue(); }
     };
     xhr.onload = () => {
       let json = {};
@@ -4026,6 +4030,8 @@ const _inst = {
   results: [],              // 終わったもの（新しい順・最大5件） { filename, ok, message, at }
   myUuids: new Map(),       // このページから送った job_id -> モデル UUID（順番待ち中の二重送信を防ぐ）
   cancelling: new Set(),    // 取り消し中の job_id
+  local: [],                // このページからまだ送り終えていないファイル（_uploadFiles の要素）。phase: waiting / sending / accepting
+  sendPct: 0,
 };
 
 const _instBusy = () => !!_inst.current || _inst.queue.length > 0;
@@ -4078,7 +4084,29 @@ function renderInstallQueue() {
         <button class="iq-cancel" ${busy ? 'disabled' : ''} onclick="cancelQueuedInstall('${_iqEsc(q.job_id)}')">${busy ? '取り消し中...' : '取り消し'}</button>
       </div>`);
   });
+  // このページからまだ送り終えていないもの（ルーターにはまだ届いていない）
+  const local = _inst.local.filter(e => e.phase);
+  local.forEach((e, i) => {
+    const pos = _inst.queue.length + i + 1;
+    const sub = e.phase === 'sending' ? `このページから送信中 ${Math.floor(_inst.sendPct)}%`
+      : e.phase === 'accepting' ? '送信済み・サーバーで受け付け中...'
+      : 'このページから送る予定（ページを閉じると送られません）';
+    rows.push(`
+      <div class="iq-row local">
+        <div class="iq-pos">${pos}番目</div>
+        <div class="iq-name">${_iqEsc(e.file.name)}<span class="iq-sub">${sub}</span>
+          ${e.phase === 'sending' ? `<div class="iq-mini-bar"><div style="width:${_inst.sendPct}%"></div></div>` : ''}
+        </div>
+        <div class="iq-time">${_fmtMB(e.file.size)} MB</div>
+        ${e.phase === 'waiting' ? `<button class="iq-cancel" onclick="cancelLocalUpload(${_inst.local.indexOf(e)})">取り消し</button>` : '<div></div>'}
+      </div>`);
+  });
   list.innerHTML = rows.length ? rows.join('') : '<div class="vram-empty">順番待ちはありません</div>';
+  const cnt = document.getElementById('iqCount');
+  if (cnt) {
+    const waiting = _inst.queue.length + local.length;
+    cnt.textContent = cur || waiting ? `実行中 ${cur ? 1 : 0}・待ち ${waiting} 本` : '';
+  }
   const res = document.getElementById('iqResults');
   if (res) {
     res.innerHTML = _inst.results.length
@@ -4228,6 +4256,15 @@ async function refreshInstallQueue() {
   watchInstalls();
 }
 
+// まだ送っていないファイルの取り消し（ページの中だけで完結。サーバーには何も届いていない）
+function cancelLocalUpload(idx) {
+  const e = _inst.local[idx];
+  if (!e || e.phase !== 'waiting') return;
+  e.phase = ''; e.state = 'held'; e.reason = '取り消しました（送っていません）';
+  _uploadRenderList();
+  renderInstallQueue();
+}
+
 async function cancelQueuedInstall(jobId) {
   const q = _inst.queue.find(x => x.job_id === jobId);
   const name = q ? q.filename : jobId;
@@ -4258,16 +4295,21 @@ async function installModel() {
   btn.disabled = true;
   let sent = 0, held = 0;
   const failed = [];
+  targets.forEach(e => { e.phase = 'waiting'; });
+  _inst.local = targets;
+  renderInstallQueue();
   for (let i = 0; i < targets.length; i++) {
     const e = targets[i];
+    if (e.state !== 'ok') continue;   // 送る前に取り消されたもの
     const label = targets.length > 1 ? `(${i + 1}/${targets.length}) ${e.file.name}: ` : '';
     // 選んだあとに別の画面などから同じモデルが入った場合に備え、送る直前にももう一度確かめる
     const dup = await findInstalledDuplicate(e.file);
     if (dup) {
       e.state = 'skip'; e.reason = dup.queued ? '順番待ち（または実行中）です' : 'インストール済みです';
-      failed.push(e); _uploadRenderList(); continue;
+      e.phase = ''; failed.push(e); _uploadRenderList(); renderInstallQueue(); continue;
     }
     _inst.uploading = true;
+    e.phase = 'sending'; _inst.sendPct = 0; renderInstallQueue();
     uploadSetBar(0);
     uploadShowStatus(`${label}アップロード中... 0%（0.0 / ${_fmtMB(e.file.size)} MB）`, '');
     try {
@@ -4290,18 +4332,22 @@ async function installModel() {
       failed.push(e);
       if (/順番待ちがいっぱい|HTTP 429/.test(err.message)) {
         // 残りは送らずに止める（順番待ちが空いたら、もう一度選んで送ってもらう）
-        for (const rest of targets.slice(i + 1)) { rest.state = 'held'; rest.reason = '順番待ちがいっぱいのため送っていません'; held++; }
+        for (const rest of targets.slice(i + 1)) { if (rest.state !== 'ok') continue; rest.phase = ''; rest.state = 'held'; rest.reason = '順番待ちがいっぱいのため送っていません'; held++; }
         e.state = 'held'; e.reason = '順番待ちがいっぱいのため送っていません'; held++; failed.pop();
         _uploadRenderList();
         break;
       }
     } finally {
       _inst.uploading = false;
+      e.phase = '';
     }
     _uploadRenderList();
     renderInstallQueue();
   }
   _inst.uploading = false;
+  targets.forEach(e => { e.phase = ''; });
+  _inst.local = [];
+  renderInstallQueue();
   // 結果のまとめ。送れなかったものがあれば一覧を残す（もう一度選び直せるように）
   const notes = [];
   if (sent) notes.push(`${sent} 本を受け付けました`);
