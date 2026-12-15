@@ -866,7 +866,7 @@
   .upload-clear-btn:hover { border-color: var(--accent); color: var(--accent); }
   .upload-progress {
     margin-top: 0.8rem; font-size: 0.8rem; color: var(--text-muted);
-    display: none;
+    display: none; white-space: pre-line; line-height: 1.6;
   }
   .upload-progress.visible { display: block; }
   /* 進捗バー（アップロード → 各ノードへのインストール） */
@@ -2455,7 +2455,7 @@ const _TABS = ['tts', 'dict', 'replacer', 'history', 'kana', 'reader', 'backends
   };
 })();
 
-const UI_VERSION = '2026-12-15 r29';
+const UI_VERSION = '2026-12-15 r30';
 document.getElementById('uiVer').textContent = 'UI ' + UI_VERSION;
 const _LS_FS = 'aivis_fs';
 function setFontSize(v, save = true) {
@@ -3791,7 +3791,8 @@ function uploadSetFile(file) {
     if (_uploadFile !== file) return; // 確認中に別のファイルが選ばれた
     if (dup) { uploadShowStatus(dupMessage(dup), 'error'); return; }
     btn.disabled = false;
-    uploadShowStatus('', '');
+    // 前のインストールが進んでいれば、その様子を出し続ける
+    if (_instBusy()) _instRender(); else { uploadShowStatus('', ''); uploadSetBar(null); }
   });
 }
 
@@ -3831,6 +3832,9 @@ async function findInstalledDuplicate(file) {
   try {
     const mf = await readAivmxManifest(file);
     if (!mf) return null;
+    file._aivmUuid = mf.uuid;
+    // このページから送って、まだ順番待ち・インストール中のもの
+    if ([..._inst.myUuids.values()].includes(mf.uuid)) return { uuid: mf.uuid, name: mf.name || file.name, queued: true };
     const res = await apiFetch(`/models`);
     if (!res.ok) return null;
     const models = await res.json();
@@ -3842,6 +3846,7 @@ async function findInstalledDuplicate(file) {
 }
 
 function dupMessage(dup) {
+  if (dup.queued) return `エラー: 「${dup.name}」はすでにインストールの順番待ち（または実行中）です。`;
   return `エラー: 「${dup.name}」はすでにインストールされています。入れ直す場合は、先に一覧からアンインストールしてください。`;
 }
 
@@ -3911,114 +3916,195 @@ function uploadShowStatus(msg, type) {
   el.style.color = type === 'error' ? 'var(--error)' : type === 'success' ? 'var(--success)' : 'var(--text-muted)';
 }
 
-// SSE でインストールの進捗を受け取り、完了(finish)まで待つ。
-// 認証ヘッダーを付けるため EventSource ではなく fetch のストリームで読む。
-// ストリームが切れたら状態 API で確認し、まだ実行中なら再接続する。
-async function waitInstallBySSE(jobId) {
-  const nodes = new Map();   // backend_url -> started | retrying | done | failed
-  const render = () => {
-    const all = [...nodes.values()];
+// ==========================================
+//  インストールの見守り（順番待ち対応）
+// ==========================================
+// ルーターはアップロードを受け付けると順番待ち（RabbitMQ）に並べ、1本ずつ全ノードへ入れる。
+// 画面は「自分が送った1本」ではなく、ルーター全体の様子（実行中の1本＋順番待ち）を SSE で見守る。
+// 認証ヘッダーを付けるため EventSource ではなく fetch のストリームで読む。切れたら状態 API で確認して繋ぎ直す。
+const _inst = {
+  watching: false,
+  uploading: false,         // 自分のアップロード中は、バーと文言をアップロードの表示に任せる
+  current: null,            // { job_id, filename, nodes: Map(url -> started|retrying|done|failed) }
+  queue: [],                // [{ job_id, filename }]
+  results: [],              // 終わったもの（新しい順・最大3件） { filename, ok, message }
+  myUuids: new Map(),       // このページから送った job_id -> モデル UUID（順番待ち中の二重送信を防ぐ）
+};
+
+function _instRender() {
+  if (_inst.uploading) return;
+  const lines = [];
+  const cur = _inst.current;
+  if (cur) {
+    const all = [...cur.nodes.values()];
     const done = all.filter(v => v === 'done' || v === 'failed').length;
     const retrying = all.filter(v => v === 'retrying').length;
     const failed = all.filter(v => v === 'failed').length;
-    // ノード数がわかるまでは割合不明、わかったら 50〜100% の範囲で進める
-    uploadSetBar(all.length ? 50 + (done / all.length) * 50 : 'indeterminate');
-    uploadShowStatus(
-      `インストール中... ノード ${done} / ${all.length} 完了`
+    uploadSetBar(all.length ? (done / all.length) * 100 : 'indeterminate');
+    lines.push(`インストール中: ${cur.filename || ''}  ノード ${done} / ${all.length || '?'} 完了`
       + (retrying ? `（${retrying} 台は接続できず、やり直し中）` : '')
-      + (failed ? `（${failed} 台は失敗）` : ''), '');
-  };
-  for (let attempt = 0; attempt < 200; attempt++) {
-    try {
-      const res = await apiFetch(`/events/install`, { headers: { 'Accept': 'text/event-stream' } });
-      if (!res.ok || !res.body) throw new Error('stream unavailable');
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      for (;;) {
-        const { value, done: eof } = await reader.read();
-        if (eof) break;
-        buf += dec.decode(value, { stream: true });
-        let idx;
-        while ((idx = buf.indexOf('\n\n')) >= 0) {
-          const block = buf.slice(0, idx); buf = buf.slice(idx + 2);
-          const m = block.match(/^data: (.*)$/m);
-          if (!m) continue; // ": ping" などのコメント行
-          const ev = JSON.parse(m[1]);
-          if (ev.type === 'snapshot' && ev.job_id === jobId && ev.state !== 'running') { reader.cancel(); return ev; }
-          if (ev.type === 'snapshot' && ev.job_id === jobId && ev.nodes) {
-            // 途中から接続したとき（ページを開き直した・ルーターが再起動して再開した）は、各台の今の状態から表示する
-            for (const [u, n] of Object.entries(ev.nodes)) {
-              nodes.set(u, { running: 'started', retrying: 'retrying', done: 'done', failed: 'failed' }[n.status] || 'started');
-            }
-            render();
-          }
-          if (ev.job_id !== jobId) continue;
-          if (ev.type === 'node') {
-            nodes.set(ev.backend_url, { started: 'started', retry: 'retrying', done: 'done', failed: 'failed' }[ev.status] || 'started');
-            render();
-          } else if (ev.type === 'resume') {
-            uploadShowStatus(`ルーターが再起動したので、残り ${ev.pending.length} 台のインストールを再開しました`, '');
-          } else if (ev.type === 'finish') { reader.cancel(); return ev; }
-        }
-      }
-    } catch (_) { /* 下の状態確認へ */ }
-    // 切断・未対応のときは状態 API で確認して、実行中なら少し待って再接続
-    try {
-      const sr = await apiFetch(`/models/install/status`);
-      if (sr.ok) { const st = await sr.json(); if (st.state && st.state !== 'running') return st; }
-    } catch (_) {}
-    await new Promise(r => setTimeout(r, 3000));
+      + (failed ? `（${failed} 台は失敗）` : ''));
   }
-  return { state: 'failed', message: '進捗の取得がタイムアウトしました（インストールは裏で続いている可能性があります）' };
+  if (_inst.queue.length) {
+    lines.push(`順番待ち ${_inst.queue.length} 本: ${_inst.queue.map(q => q.filename).join(' → ')}`);
+  }
+  for (const r of _inst.results) lines.push(`${r.ok ? '✓' : '✗'} ${r.filename}: ${r.message}`);
+  if (!cur) {
+    if (_inst.results.length && !_inst.queue.length) uploadSetBar(100, { error: !_inst.results[0].ok });
+    else if (_inst.queue.length) uploadSetBar('indeterminate');
+  }
+  const anyFail = !cur && !_inst.queue.length && _inst.results.length && !_inst.results[0].ok;
+  const allOk = !cur && !_inst.queue.length && _inst.results.length && _inst.results[0].ok;
+  uploadShowStatus(lines.join('\n'), anyFail ? 'error' : allOk ? 'success' : '');
+}
+
+function _instPushResult(filename, ok, message) {
+  _inst.results.unshift({ filename, ok, message });
+  _inst.results = _inst.results.slice(0, 3);
+}
+
+// ルーターの状態（snapshot / 状態 API の応答）を画面の状態に取り込む
+function _instApplySnapshot(st) {
+  _inst.queue = Array.isArray(st.queue) ? st.queue.map(q => ({ job_id: q.job_id, filename: q.filename })) : [];
+  if (st.state === 'running' && st.job_id) {
+    const nodes = new Map();
+    for (const [u, n] of Object.entries(st.nodes || {})) {
+      nodes.set(u, { running: 'started', retrying: 'retrying', done: 'done', failed: 'failed' }[n.status] || 'started');
+    }
+    _inst.current = { job_id: st.job_id, filename: st.filename, nodes };
+  } else {
+    _inst.current = null;
+  }
+}
+
+const _instBusy = () => !!_inst.current || _inst.queue.length > 0;
+
+async function _instFinish() {
+  // 全部終わった: モデル一覧を更新
+  _instRender();
+  try { await loadModels(); } catch (_) {}
+}
+
+async function watchInstalls() {
+  if (_inst.watching) return;
+  _inst.watching = true;
+  try {
+    for (let attempt = 0; attempt < 400; attempt++) {
+      try {
+        const res = await apiFetch(`/events/install`, { headers: { 'Accept': 'text/event-stream' } });
+        if (!res.ok || !res.body) throw new Error('stream unavailable');
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        for (;;) {
+          const { value, done: eof } = await reader.read();
+          if (eof) break;
+          buf += dec.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf('\n\n')) >= 0) {
+            const block = buf.slice(0, idx); buf = buf.slice(idx + 2);
+            const m = block.match(/^data: (.*)$/m);
+            if (!m) continue; // ": ping" などのコメント行
+            const ev = JSON.parse(m[1]);
+            if (ev.type === 'snapshot' || (!ev.type && ev.state)) {
+              _instApplySnapshot(ev);
+            } else if (ev.type === 'queued') {
+              if (!_inst.queue.some(q => q.job_id === ev.job_id)) _inst.queue.push({ job_id: ev.job_id, filename: ev.filename });
+            } else if (ev.type === 'start' || ev.type === 'resume') {
+              _inst.queue = _inst.queue.filter(q => q.job_id !== ev.job_id);
+              const nodes = new Map((ev.pending || []).map(u => [u, 'started']));
+              _inst.current = { job_id: ev.job_id, filename: ev.filename, nodes };
+            } else if (ev.type === 'node') {
+              if (!_inst.current || _inst.current.job_id !== ev.job_id) {
+                _inst.current = { job_id: ev.job_id, filename: '', nodes: new Map() };
+              }
+              _inst.current.nodes.set(ev.backend_url,
+                { started: 'started', retry: 'retrying', done: 'done', failed: 'failed' }[ev.status] || 'started');
+            } else if (ev.type === 'finish') {
+              const fn = (_inst.current && _inst.current.job_id === ev.job_id && _inst.current.filename) || ev.filename || 'モデル';
+              _instPushResult(fn, ev.state === 'done', ev.message || (ev.state === 'done' ? '完了' : 'インストール失敗'));
+              _inst.myUuids.delete(ev.job_id);
+              if (_inst.current && _inst.current.job_id === ev.job_id) _inst.current = null;
+              try { await loadModels(); } catch (_) {}
+            }
+            _instRender();
+            if (!_instBusy() && ev.type !== 'snapshot') { reader.cancel(); await _instFinish(); return; }
+            if (ev.type === 'snapshot' && !_instBusy()) { reader.cancel(); return; }  // 何も動いていない
+          }
+        }
+      } catch (_) { /* 下の状態確認へ */ }
+      // 切断・未対応のときは状態 API で確認して、まだ動いていれば少し待って繋ぎ直す
+      try {
+        const sr = await apiFetch(`/models/install/status`);
+        if (sr.ok) {
+          const st = await sr.json();
+          const wasBusy = _instBusy();
+          _instApplySnapshot(st);
+          if (!_instBusy()) {
+            if (wasBusy && st.job_id && (st.state === 'done' || st.state === 'failed')) {
+              _instPushResult(st.filename || 'モデル', st.state === 'done', st.message || '');
+            }
+            await _instFinish();
+            return;
+          }
+          _instRender();
+        }
+      } catch (_) {}
+      await new Promise(r => setTimeout(r, 3000));
+    }
+    uploadShowStatus('進捗の取得がタイムアウトしました（インストールは裏で続いている可能性があります）', 'error');
+  } finally {
+    _inst.watching = false;
+  }
 }
 
 async function installModel() {
   if (!_uploadFile) return;
+  const file = _uploadFile;
   const btn = document.getElementById('uploadBtn');
   btn.disabled = true;
   // 選んだあとに別の画面などから同じモデルが入った場合に備え、送る直前にももう一度確かめる
   uploadShowStatus('インストール済みかどうか確認しています...', '');
-  const dup = await findInstalledDuplicate(_uploadFile);
+  const dup = await findInstalledDuplicate(file);
   if (dup) { uploadShowStatus(dupMessage(dup), 'error'); return; }
+  _inst.uploading = true;
   uploadSetBar(0);
-  uploadShowStatus(`アップロード中... 0%（0.0 / ${_fmtMB(_uploadFile.size)} MB）`, '');
+  uploadShowStatus(`アップロード中... 0%（0.0 / ${_fmtMB(file.size)} MB）`, '');
   try {
     const form = new FormData();
-    form.append('file', _uploadFile, _uploadFile.name);
+    form.append('file', file, file.name);
     const json = await uploadWithProgress(`/models/install`, form);
-    // 受付後はルーターが裏でインストールする。進捗は SSE（Zenoh の pub/sub を中継）で受け取る
-    uploadSetBar('indeterminate');
-    uploadShowStatus('インストール中...（全ノードへ配信しています）', '');
-    const st = await waitInstallBySSE(json.job_id);
-    if (st.state !== 'done') throw new Error(st.message || 'インストール失敗');
-    uploadSetBar(100);
-    uploadShowStatus(`✓ ${st.message}`, 'success');
+    if (file._aivmUuid) _inst.myUuids.set(json.job_id, file._aivmUuid);
+    _inst.uploading = false;
+    // 受け付けたら、すぐ次のファイルを選べるようにする（インストールはルーターが順番に進める）
     uploadClear(true);
-    await loadModels();
-  } catch(e) {
+    if (json.state === 'queued') {
+      if (!_inst.queue.some(q => q.job_id === json.job_id)) _inst.queue.push({ job_id: json.job_id, filename: json.filename || file.name });
+    } else if (!_inst.current) {
+      _inst.current = { job_id: json.job_id, filename: json.filename || file.name, nodes: new Map() };
+    }
+    _instRender();
+    watchInstalls();
+  } catch (e) {
+    _inst.uploading = false;
     uploadSetBar(100, { error: true });
     uploadShowStatus(`エラー: ${e.message}`, 'error');
   } finally {
+    _inst.uploading = false;
     btn.disabled = false;
   }
 }
 
-// ページを開いた（開き直した）とき、裏でインストールが続いていれば、その進捗に再接続する。
+// ページを開いた（開き直した）とき、裏でインストールや順番待ちがあれば、その見守りを再開する。
 async function resumeInstallWatch() {
   try {
     const sr = await apiFetch(`/models/install/status`);
     if (!sr.ok) return;
     const st = await sr.json();
-    if (st.state !== 'running' || !st.job_id) return;
-    const btn = document.getElementById('uploadBtn');
-    if (btn) btn.disabled = true;
-    uploadSetBar('indeterminate');
-    uploadShowStatus('インストールが続いています。進捗を確認しています...', '');
-    const fin = await waitInstallBySSE(st.job_id);
-    if (fin.state === 'done') { uploadSetBar(100); uploadShowStatus(`✓ ${fin.message}`, 'success'); await loadModels(); }
-    else { uploadSetBar(100, { error: true }); uploadShowStatus(`エラー: ${fin.message || 'インストール失敗'}`, 'error'); }
-    if (btn) btn.disabled = false;
+    _instApplySnapshot(st);
+    if (!_instBusy()) return;
+    _instRender();
+    watchInstalls();
   } catch (_) { /* 接続できなければ何もしない */ }
 }
 
