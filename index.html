@@ -2455,7 +2455,7 @@ const _TABS = ['tts', 'dict', 'replacer', 'history', 'kana', 'reader', 'backends
   };
 })();
 
-const UI_VERSION = '2026-12-15 r28';
+const UI_VERSION = '2026-12-15 r29';
 document.getElementById('uiVer').textContent = 'UI ' + UI_VERSION;
 const _LS_FS = 'aivis_fs';
 function setFontSize(v, save = true) {
@@ -3781,7 +3781,68 @@ function uploadSetFile(file) {
   fnEl.textContent = `${file.name}  (${(file.size / 1024 / 1024).toFixed(1)} MB)`;
   fnEl.style.display = 'inline-block';
   document.getElementById('uploadActions').style.display = 'flex';
+  uploadSetBar(null);
   uploadShowStatus('', '');
+  // 選んだ時点で「すでに入っているモデルか」を確かめ、入っていればインストールできないようにする
+  const btn = document.getElementById('uploadBtn');
+  btn.disabled = true;
+  uploadShowStatus('インストール済みかどうか確認しています...', '');
+  findInstalledDuplicate(file).then(dup => {
+    if (_uploadFile !== file) return; // 確認中に別のファイルが選ばれた
+    if (dup) { uploadShowStatus(dupMessage(dup), 'error'); return; }
+    btn.disabled = false;
+    uploadShowStatus('', '');
+  });
+}
+
+// .aivmx は ONNX 形式で、モデルの情報（aivm_manifest。中にモデルの UUID がある）はファイルの末尾付近に入っている。
+// 数百 MB のファイル全体は読まず、末尾から 8 MB ずつさかのぼって探す（最大 64 MB）。
+async function readAivmxManifest(file) {
+  const KEY = new TextEncoder().encode('aivm_manifest');
+  const CHUNK = 8 * 1024 * 1024, MAX = 64 * 1024 * 1024, OVERLAP = 64 * 1024;
+  const indexOf = (hay, needle) => {
+    outer: for (let i = hay.length - needle.length; i >= 0; i--) {
+      for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
+      return i;
+    }
+    return -1;
+  };
+  for (let end = file.size; end > 0 && file.size - end < MAX; end -= CHUNK) {
+    const start = Math.max(0, end - CHUNK);
+    // 区切り目をまたいでも見落とさないよう、少し後ろまで重ねて読む
+    const buf = new Uint8Array(await file.slice(start, Math.min(file.size, end + OVERLAP)).arrayBuffer());
+    const at = indexOf(buf, KEY);
+    if (at < 0) continue;
+    const head = new Uint8Array(await file.slice(start + at, start + at + OVERLAP).arrayBuffer());
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(head);
+    // manifest ではモデル自体の uuid / name が話者の情報より前に書かれている
+    const uuid = text.match(/"uuid"\s*:\s*"([0-9a-fA-F-]{36})"/);
+    const name = text.match(/"name"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+    if (!uuid) return null;
+    let n = null;
+    try { n = name ? JSON.parse(`"${name[1]}"`) : null; } catch (_) {}
+    return { uuid: uuid[1].toLowerCase(), name: n };
+  }
+  return null;
+}
+
+// インストール済みなら { uuid, name } を返す。判定できないとき（情報が読めない・一覧が取れない）は null（従来どおり送る）
+async function findInstalledDuplicate(file) {
+  try {
+    const mf = await readAivmxManifest(file);
+    if (!mf) return null;
+    const res = await apiFetch(`/models`);
+    if (!res.ok) return null;
+    const models = await res.json();
+    const hit = Array.isArray(models) && models.find(m => String(m.aivm_uuid || '').toLowerCase() === mf.uuid);
+    return hit ? { uuid: mf.uuid, name: hit.model_name || mf.name || mf.uuid } : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function dupMessage(dup) {
+  return `エラー: 「${dup.name}」はすでにインストールされています。入れ直す場合は、先に一覧からアンインストールしてください。`;
 }
 
 // keepStatus: 完了メッセージを残したままファイル選択だけ戻したいときに true
@@ -3916,6 +3977,10 @@ async function installModel() {
   if (!_uploadFile) return;
   const btn = document.getElementById('uploadBtn');
   btn.disabled = true;
+  // 選んだあとに別の画面などから同じモデルが入った場合に備え、送る直前にももう一度確かめる
+  uploadShowStatus('インストール済みかどうか確認しています...', '');
+  const dup = await findInstalledDuplicate(_uploadFile);
+  if (dup) { uploadShowStatus(dupMessage(dup), 'error'); return; }
   uploadSetBar(0);
   uploadShowStatus(`アップロード中... 0%（0.0 / ${_fmtMB(_uploadFile.size)} MB）`, '');
   try {
