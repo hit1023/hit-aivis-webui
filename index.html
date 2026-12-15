@@ -869,6 +869,28 @@
     display: none;
   }
   .upload-progress.visible { display: block; }
+  /* 進捗バー（アップロード → 各ノードへのインストール） */
+  .upload-bar {
+    margin-top: 0.6rem; height: 8px; border-radius: 999px;
+    background: var(--surface2); overflow: hidden; display: none;
+  }
+  .upload-bar.visible { display: block; }
+  .upload-bar-fill {
+    height: 100%; width: 0%; border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+    transition: width 0.25s ease;
+  }
+  /* 割合がわからない待ち時間（サーバー側の受け取り処理など）は左右に流れる表示にする */
+  .upload-bar.indeterminate .upload-bar-fill {
+    width: 35% !important; animation: upload-bar-slide 1.2s ease-in-out infinite;
+  }
+  @keyframes upload-bar-slide {
+    0% { transform: translateX(-100%); } 100% { transform: translateX(290%); }
+  }
+  .upload-bar.error .upload-bar-fill { background: var(--error); }
+  @media (prefers-reduced-motion: reduce) {
+    .upload-bar.indeterminate .upload-bar-fill { animation: none; width: 100% !important; opacity: 0.5; }
+  }
 
   .api-indicator { display: flex; align-items: center; gap: 0.5rem; font-size: 0.75rem; color: var(--text-muted); margin-top: 0.5rem; }
   .api-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--success); box-shadow: 0 0 6px var(--success); }
@@ -1625,7 +1647,8 @@
         <button class="upload-btn" id="uploadBtn" onclick="installModel()">インストール</button>
         <button class="upload-clear-btn" onclick="uploadClear()">クリア</button>
       </div>
-      <div class="upload-progress" id="uploadProgress"></div>
+      <div class="upload-bar" id="uploadBar" role="progressbar" aria-label="モデルのインストール進捗" aria-valuemin="0" aria-valuemax="100"><div class="upload-bar-fill" id="uploadBarFill"></div></div>
+      <div class="upload-progress" id="uploadProgress" aria-live="polite"></div>
     </div>
 
   </div><!-- /page-tts -->
@@ -2432,7 +2455,7 @@ const _TABS = ['tts', 'dict', 'replacer', 'history', 'kana', 'reader', 'backends
   };
 })();
 
-const UI_VERSION = '2026-11-15 r27';
+const UI_VERSION = '2026-12-15 r28';
 document.getElementById('uiVer').textContent = 'UI ' + UI_VERSION;
 const _LS_FS = 'aivis_fs';
 function setFontSize(v, save = true) {
@@ -3761,12 +3784,63 @@ function uploadSetFile(file) {
   uploadShowStatus('', '');
 }
 
-function uploadClear() {
+// keepStatus: 完了メッセージを残したままファイル選択だけ戻したいときに true
+function uploadClear(keepStatus = false) {
   _uploadFile = null;
   document.getElementById('aivmxFile').value = '';
   document.getElementById('uploadFilename').style.display = 'none';
   document.getElementById('uploadActions').style.display = 'none';
-  uploadShowStatus('', '');
+  if (!keepStatus) { uploadShowStatus('', ''); uploadSetBar(null); }
+}
+
+// 進捗バーの表示。pct: 0〜100 の数値 / 'indeterminate'（割合不明の待ち） / null（隠す）
+function uploadSetBar(pct, { error = false } = {}) {
+  const bar = document.getElementById('uploadBar');
+  const fill = document.getElementById('uploadBarFill');
+  if (!bar || !fill) return;
+  bar.classList.toggle('visible', pct !== null);
+  bar.classList.toggle('indeterminate', pct === 'indeterminate');
+  bar.classList.toggle('error', !!error);
+  if (typeof pct === 'number') {
+    const v = Math.max(0, Math.min(100, pct));
+    fill.style.width = `${v}%`;
+    bar.setAttribute('aria-valuenow', String(Math.round(v)));
+  } else {
+    bar.removeAttribute('aria-valuenow');
+  }
+}
+
+const _fmtMB = b => (b / 1024 / 1024).toFixed(1);
+
+// fetch は送信の進み具合を取れないため、アップロードだけ XMLHttpRequest で送る。
+// 進捗バーは「アップロード（0〜50%）」+「各ノードへのインストール（50〜100%）」の2段階で表示する。
+function uploadWithProgress(path, form) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', getApiUrl() + path);
+    const key = getApiKey();
+    if (key) xhr.setRequestHeader('Authorization', `Bearer ${key}`);
+    xhr.upload.onprogress = e => {
+      if (!e.lengthComputable) { uploadSetBar('indeterminate'); return; }
+      const pct = (e.loaded / e.total) * 100;
+      uploadSetBar(pct / 2);
+      uploadShowStatus(`アップロード中... ${Math.floor(pct)}%（${_fmtMB(e.loaded)} / ${_fmtMB(e.total)} MB）`, '');
+    };
+    xhr.upload.onload = () => {
+      // 送り終わってから受付の返事が来るまで少し時間がかかることがある
+      uploadSetBar(50);
+      uploadShowStatus('アップロード完了。サーバーで受け付けています...', '');
+    };
+    xhr.onload = () => {
+      let json = {};
+      try { json = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+      if (xhr.status >= 200 && xhr.status < 300) resolve(json);
+      else reject(new Error(json.detail || `インストール失敗（HTTP ${xhr.status}）`));
+    };
+    xhr.onerror = () => reject(new Error('アップロード中に通信が切れました'));
+    xhr.onabort = () => reject(new Error('アップロードが中断されました'));
+    xhr.send(form);
+  });
 }
 
 function uploadShowStatus(msg, type) {
@@ -3786,6 +3860,8 @@ async function waitInstallBySSE(jobId) {
     const done = all.filter(v => v === 'done' || v === 'failed').length;
     const retrying = all.filter(v => v === 'retrying').length;
     const failed = all.filter(v => v === 'failed').length;
+    // ノード数がわかるまでは割合不明、わかったら 50〜100% の範囲で進める
+    uploadSetBar(all.length ? 50 + (done / all.length) * 50 : 'indeterminate');
     uploadShowStatus(
       `インストール中... ノード ${done} / ${all.length} 完了`
       + (retrying ? `（${retrying} 台は接続できず、やり直し中）` : '')
@@ -3840,21 +3916,23 @@ async function installModel() {
   if (!_uploadFile) return;
   const btn = document.getElementById('uploadBtn');
   btn.disabled = true;
-  uploadShowStatus('アップロード中...', '');
+  uploadSetBar(0);
+  uploadShowStatus(`アップロード中... 0%（0.0 / ${_fmtMB(_uploadFile.size)} MB）`, '');
   try {
     const form = new FormData();
     form.append('file', _uploadFile, _uploadFile.name);
-    const res = await apiFetch(`/models/install`, { method: 'POST', body: form });
-    const json = await res.json();
-    if (!res.ok) throw new Error(json.detail || 'インストール失敗');
+    const json = await uploadWithProgress(`/models/install`, form);
     // 受付後はルーターが裏でインストールする。進捗は SSE（Zenoh の pub/sub を中継）で受け取る
+    uploadSetBar('indeterminate');
     uploadShowStatus('インストール中...（全ノードへ配信しています）', '');
     const st = await waitInstallBySSE(json.job_id);
     if (st.state !== 'done') throw new Error(st.message || 'インストール失敗');
+    uploadSetBar(100);
     uploadShowStatus(`✓ ${st.message}`, 'success');
-    uploadClear();
+    uploadClear(true);
     await loadModels();
   } catch(e) {
+    uploadSetBar(100, { error: true });
     uploadShowStatus(`エラー: ${e.message}`, 'error');
   } finally {
     btn.disabled = false;
@@ -3870,10 +3948,11 @@ async function resumeInstallWatch() {
     if (st.state !== 'running' || !st.job_id) return;
     const btn = document.getElementById('uploadBtn');
     if (btn) btn.disabled = true;
+    uploadSetBar('indeterminate');
     uploadShowStatus('インストールが続いています。進捗を確認しています...', '');
     const fin = await waitInstallBySSE(st.job_id);
-    if (fin.state === 'done') { uploadShowStatus(`✓ ${fin.message}`, 'success'); await loadModels(); }
-    else uploadShowStatus(`エラー: ${fin.message || 'インストール失敗'}`, 'error');
+    if (fin.state === 'done') { uploadSetBar(100); uploadShowStatus(`✓ ${fin.message}`, 'success'); await loadModels(); }
+    else { uploadSetBar(100, { error: true }); uploadShowStatus(`エラー: ${fin.message || 'インストール失敗'}`, 'error'); }
     if (btn) btn.disabled = false;
   } catch (_) { /* 接続できなければ何もしない */ }
 }
