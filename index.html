@@ -846,9 +846,16 @@
   .upload-label { font-size: 0.85rem; color: var(--text-muted); }
   .upload-label strong { color: var(--accent); }
   .upload-filename {
-    margin-top: 0.6rem; font-size: 0.8rem; color: var(--text);
-    background: var(--surface2); border-radius: 6px; padding: 0.3rem 0.7rem; display: inline-block;
+    margin: 0.6rem auto 0; font-size: 0.8rem; color: var(--text); max-width: 34rem; text-align: left;
+    background: var(--surface2); border-radius: 6px; padding: 0.35rem 0.7rem;
   }
+  .uf-row { display: flex; align-items: baseline; gap: 0.5rem; padding: 0.12rem 0; flex-wrap: wrap; }
+  .uf-icon { width: 1rem; text-align: center; color: var(--text-muted); }
+  .uf-row.ok .uf-icon { color: var(--success); }
+  .uf-row.ng .uf-icon, .uf-row.ng .uf-reason { color: var(--error); }
+  .uf-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .uf-size { font-size: 0.72rem; color: var(--text-muted); white-space: nowrap; }
+  .uf-reason { flex-basis: 100%; padding-left: 1.5rem; font-size: 0.72rem; }
   .upload-actions { margin-top: 1rem; display: flex; gap: 0.6rem; justify-content: center; }
   .upload-btn {
     background: linear-gradient(135deg, var(--accent), var(--accent2));
@@ -1668,10 +1675,10 @@
       <div class="upload-zone" id="uploadZone"
            ondragover="uploadDragOver(event)" ondragleave="uploadDragLeave(event)" ondrop="uploadDrop(event)"
            onclick="document.getElementById('aivmxFile').click()">
-        <input type="file" id="aivmxFile" accept=".aivmx" onclick="event.stopPropagation()" onchange="uploadFileSelected(event)">
+        <input type="file" id="aivmxFile" accept=".aivmx" multiple onclick="event.stopPropagation()" onchange="uploadFileSelected(event)">
         <div class="upload-icon"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></div>
         <div class="upload-label">
-          <strong>クリック</strong> またはここに .aivmx をドロップ
+          <strong>クリック</strong> またはここに .aivmx をドロップ（複数可）
         </div>
         <div class="upload-filename" id="uploadFilename" style="display:none"></div>
       </div>
@@ -2505,7 +2512,7 @@ const _TABS = ['tts', 'dict', 'replacer', 'history', 'kana', 'reader', 'backends
   };
 })();
 
-const UI_VERSION = '2026-12-15 r31';
+const UI_VERSION = '2026-12-15 r32';
 document.getElementById('uiVer').textContent = 'UI ' + UI_VERSION;
 const _LS_FS = 'aivis_fs';
 function setFontSize(v, save = true) {
@@ -3798,7 +3805,8 @@ async function loadModels() {
 //  モデルアップロード
 // ==========================================
 
-let _uploadFile = null;
+// 選んだファイル（複数可）。state: checking / ok / skip（理由 reason 付き）/ sent / error / held
+let _uploadFiles = [];
 
 function uploadDragOver(e) {
   e.preventDefault();
@@ -3812,38 +3820,70 @@ function uploadDragLeave(e) {
 function uploadDrop(e) {
   e.preventDefault();
   document.getElementById('uploadZone').classList.remove('dragover');
-  const file = e.dataTransfer.files[0];
-  if (file) uploadSetFile(file);
+  if (e.dataTransfer.files.length) uploadSetFiles(e.dataTransfer.files);
 }
 
 function uploadFileSelected(e) {
-  const file = e.target.files[0];
-  if (file) uploadSetFile(file);
+  if (e.target.files.length) uploadSetFiles(e.target.files);
 }
 
-function uploadSetFile(file) {
-  if (!file.name.endsWith('.aivmx')) {
-    uploadShowStatus('.aivmx ファイルを選択してください', 'error');
-    return;
-  }
-  _uploadFile = file;
-  const fnEl = document.getElementById('uploadFilename');
-  fnEl.textContent = `${file.name}  (${(file.size / 1024 / 1024).toFixed(1)} MB)`;
-  fnEl.style.display = 'inline-block';
+// 1本だけ渡す古い呼び方も残す
+function uploadSetFile(file) { return uploadSetFiles([file]); }
+
+function _uploadRenderList() {
+  const el = document.getElementById('uploadFilename');
+  if (!_uploadFiles.length) { el.style.display = 'none'; return; }
+  const icon = { checking: '…', ok: '✓', skip: '✗', sent: '↑', error: '✗', held: '−' };
+  el.innerHTML = _uploadFiles.map(e => {
+    const cls = e.state === 'ok' || e.state === 'sent' ? 'ok' : e.state === 'checking' ? '' : 'ng';
+    return `<div class="uf-row ${cls}"><span class="uf-icon">${icon[e.state] || ''}</span>`
+      + `<span class="uf-name">${_iqEsc(e.file.name)}</span>`
+      + `<span class="uf-size">${_fmtMB(e.file.size)} MB</span>`
+      + (e.reason ? `<span class="uf-reason">${_iqEsc(e.reason)}</span>` : '') + '</div>';
+  }).join('');
+  el.style.display = 'block';
+  const n = _uploadFiles.filter(e => e.state === 'ok').length;
+  const btn = document.getElementById('uploadBtn');
+  btn.textContent = n > 1 ? `インストール（${n} 本）` : 'インストール';
+}
+
+async function uploadSetFiles(fileList) {
+  const entries = [...fileList].map(file => file.name.toLowerCase().endsWith('.aivmx')
+    ? { file, state: 'checking', reason: '' }
+    : { file, state: 'skip', reason: '.aivmx ではありません' });
+  _uploadFiles = entries;
+  _inst.note = '';
   document.getElementById('uploadActions').style.display = 'flex';
-  uploadSetBar(null);
-  uploadShowStatus('', '');
-  // 選んだ時点で「すでに入っているモデルか」を確かめ、入っていればインストールできないようにする
   const btn = document.getElementById('uploadBtn');
   btn.disabled = true;
+  _uploadRenderList();
+  uploadSetBar(null);
   uploadShowStatus('インストール済みかどうか確認しています...', '');
-  findInstalledDuplicate(file).then(dup => {
-    if (_uploadFile !== file) return; // 確認中に別のファイルが選ばれた
-    if (dup) { uploadShowStatus(dupMessage(dup), 'error'); return; }
-    btn.disabled = false;
-    // 前のインストールが進んでいれば、その様子を出し続ける
-    if (_instBusy()) _instRender(); else { uploadShowStatus('', ''); uploadSetBar(null); }
-  });
+  // 選んだ時点で「すでに入っているモデルか」を確かめ、入っているものは送らない
+  let models = null;
+  try { const r = await apiFetch(`/models`); if (r.ok) models = await r.json(); } catch (_) {}
+  const seen = new Set();
+  for (const e of entries) {       // 1本ずつ（数百 MB のファイルの末尾を読むので、まとめて読まない）
+    if (e.state !== 'checking') continue;
+    const dup = await findInstalledDuplicate(e.file, models);
+    if (_uploadFiles !== entries) return;   // 確認中に別のファイルが選ばれた
+    if (dup) { e.state = 'skip'; e.reason = dup.queued ? '順番待ち（または実行中）です' : 'インストール済みです'; }
+    else if (e.file._aivmUuid && seen.has(e.file._aivmUuid)) { e.state = 'skip'; e.reason = '同じモデルを2回選んでいます'; }
+    else { e.state = 'ok'; if (e.file._aivmUuid) seen.add(e.file._aivmUuid); }
+    _uploadRenderList();
+  }
+  const ok = entries.filter(e => e.state === 'ok').length;
+  const skipped = entries.length - ok;
+  btn.disabled = ok === 0;
+  if (!ok) {
+    uploadShowStatus(entries.length === 1 && entries[0].reason === 'インストール済みです'
+      ? dupMessage({ name: entries[0].file.name })
+      : 'インストールできるファイルがありません（理由は上の一覧）', 'error');
+    return;
+  }
+  _inst.note = skipped ? `選んだうち ${skipped} 本は送りません（理由は上の一覧）` : '';
+  if (_instBusy()) _instRender();
+  else { uploadSetBar(null); uploadShowStatus(_inst.note, _inst.note ? 'error' : ''); }
 }
 
 // .aivmx は ONNX 形式で、モデルの情報（aivm_manifest。中にモデルの UUID がある）はファイルの末尾付近に入っている。
@@ -3878,16 +3918,18 @@ async function readAivmxManifest(file) {
 }
 
 // インストール済みなら { uuid, name } を返す。判定できないとき（情報が読めない・一覧が取れない）は null（従来どおり送る）
-async function findInstalledDuplicate(file) {
+async function findInstalledDuplicate(file, models = null) {
   try {
     const mf = await readAivmxManifest(file);
     if (!mf) return null;
     file._aivmUuid = mf.uuid;
     // このページから送って、まだ順番待ち・インストール中のもの
     if ([..._inst.myUuids.values()].includes(mf.uuid)) return { uuid: mf.uuid, name: mf.name || file.name, queued: true };
-    const res = await apiFetch(`/models`);
-    if (!res.ok) return null;
-    const models = await res.json();
+    if (!models) {
+      const res = await apiFetch(`/models`);
+      if (!res.ok) return null;
+      models = await res.json();
+    }
     const hit = Array.isArray(models) && models.find(m => String(m.aivm_uuid || '').toLowerCase() === mf.uuid);
     return hit ? { uuid: mf.uuid, name: hit.model_name || mf.name || mf.uuid } : null;
   } catch (_) {
@@ -3902,9 +3944,11 @@ function dupMessage(dup) {
 
 // keepStatus: 完了メッセージを残したままファイル選択だけ戻したいときに true
 function uploadClear(keepStatus = false) {
-  _uploadFile = null;
+  _uploadFiles = [];
   document.getElementById('aivmxFile').value = '';
   document.getElementById('uploadFilename').style.display = 'none';
+  document.getElementById('uploadBtn').textContent = 'インストール';
+  if (!keepStatus) _inst.note = '';
   document.getElementById('uploadActions').style.display = 'none';
   if (!keepStatus) { uploadShowStatus('', ''); uploadSetBar(null); }
 }
@@ -3929,8 +3973,8 @@ function uploadSetBar(pct, { error = false } = {}) {
 const _fmtMB = b => (b / 1024 / 1024).toFixed(1);
 
 // fetch は送信の進み具合を取れないため、アップロードだけ XMLHttpRequest で送る。
-// 進捗バーは「アップロード（0〜50%）」+「各ノードへのインストール（50〜100%）」の2段階で表示する。
-function uploadWithProgress(path, form) {
+// 進捗バーは、送っている間は送信の割合、受け付けたあとは各ノードへのインストールの割合を表示する。
+function uploadWithProgress(path, form, label = '') {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', getApiUrl() + path);
@@ -3939,13 +3983,13 @@ function uploadWithProgress(path, form) {
     xhr.upload.onprogress = e => {
       if (!e.lengthComputable) { uploadSetBar('indeterminate'); return; }
       const pct = (e.loaded / e.total) * 100;
-      uploadSetBar(pct / 2);
-      uploadShowStatus(`アップロード中... ${Math.floor(pct)}%（${_fmtMB(e.loaded)} / ${_fmtMB(e.total)} MB）`, '');
+      uploadSetBar(pct);
+      uploadShowStatus(`${label}アップロード中... ${Math.floor(pct)}%（${_fmtMB(e.loaded)} / ${_fmtMB(e.total)} MB）`, '');
     };
     xhr.upload.onload = () => {
       // 送り終わってから受付の返事が来るまで少し時間がかかることがある
-      uploadSetBar(50);
-      uploadShowStatus('アップロード完了。サーバーで受け付けています...', '');
+      uploadSetBar(100);
+      uploadShowStatus(`${label}アップロード完了。サーバーで受け付けています...`, '');
     };
     xhr.onload = () => {
       let json = {};
@@ -4058,6 +4102,7 @@ function _instRender() {
       + (c.failed ? `（${c.failed} 台は失敗）` : ''));
   }
   if (_inst.queue.length) lines.push(`順番待ち ${_inst.queue.length} 本（下の Install Queue で確認・取り消しできます）`);
+  if (_inst.note) lines.push(_inst.note);
   if (!cur && !_inst.queue.length) {
     // 何も動いていない: このページで見ていた結果があれば最新の1件だけ出す
     const r = _inst.results[0];
@@ -4205,43 +4250,72 @@ async function cancelQueuedInstall(jobId) {
   }
 }
 
+// 選んだファイルを1本ずつ送る。受け付けられたものから順番待ちに並ぶ（インストールはルーターが順に進める）
 async function installModel() {
-  if (!_uploadFile) return;
-  const file = _uploadFile;
+  const targets = _uploadFiles.filter(e => e.state === 'ok');
+  if (!targets.length) return;
   const btn = document.getElementById('uploadBtn');
   btn.disabled = true;
-  // 選んだあとに別の画面などから同じモデルが入った場合に備え、送る直前にももう一度確かめる
-  uploadShowStatus('インストール済みかどうか確認しています...', '');
-  const dup = await findInstalledDuplicate(file);
-  if (dup) { uploadShowStatus(dupMessage(dup), 'error'); return; }
-  _inst.uploading = true;
-  uploadSetBar(0);
-  uploadShowStatus(`アップロード中... 0%（0.0 / ${_fmtMB(file.size)} MB）`, '');
-  try {
-    const form = new FormData();
-    form.append('file', file, file.name);
-    const json = await uploadWithProgress(`/models/install`, form);
-    if (file._aivmUuid) _inst.myUuids.set(json.job_id, file._aivmUuid);
-    _inst.uploading = false;
-    // 受け付けたら、すぐ次のファイルを選べるようにする（インストールはルーターが順番に進める）
-    uploadClear(true);
-    if (json.state === 'queued') {
-      if (!_inst.queue.some(q => q.job_id === json.job_id)) {
-        _inst.queue.push({ job_id: json.job_id, filename: json.filename || file.name, created: Date.now() / 1000 });
-      }
-    } else if (!_inst.current) {
-      _inst.current = { job_id: json.job_id, filename: json.filename || file.name, created: Date.now() / 1000, nodes: new Map() };
+  let sent = 0, held = 0;
+  const failed = [];
+  for (let i = 0; i < targets.length; i++) {
+    const e = targets[i];
+    const label = targets.length > 1 ? `(${i + 1}/${targets.length}) ${e.file.name}: ` : '';
+    // 選んだあとに別の画面などから同じモデルが入った場合に備え、送る直前にももう一度確かめる
+    const dup = await findInstalledDuplicate(e.file);
+    if (dup) {
+      e.state = 'skip'; e.reason = dup.queued ? '順番待ち（または実行中）です' : 'インストール済みです';
+      failed.push(e); _uploadRenderList(); continue;
     }
-    _instRender();
-    watchInstalls();
-  } catch (e) {
-    _inst.uploading = false;
-    uploadSetBar(100, { error: true });
-    uploadShowStatus(`エラー: ${e.message}`, 'error');
-  } finally {
-    _inst.uploading = false;
-    btn.disabled = false;
+    _inst.uploading = true;
+    uploadSetBar(0);
+    uploadShowStatus(`${label}アップロード中... 0%（0.0 / ${_fmtMB(e.file.size)} MB）`, '');
+    try {
+      const form = new FormData();
+      form.append('file', e.file, e.file.name);
+      const json = await uploadWithProgress(`/models/install`, form, label);
+      if (e.file._aivmUuid) _inst.myUuids.set(json.job_id, e.file._aivmUuid);
+      e.state = 'sent'; e.reason = json.state === 'queued' ? `受け付けました（順番待ち ${json.position} 番目）` : '受け付けました（インストール開始）';
+      sent++;
+      if (json.state === 'queued') {
+        if (!_inst.queue.some(q => q.job_id === json.job_id)) {
+          _inst.queue.push({ job_id: json.job_id, filename: json.filename || e.file.name, created: Date.now() / 1000 });
+        }
+      } else if (!_inst.current) {
+        _inst.current = { job_id: json.job_id, filename: json.filename || e.file.name, created: Date.now() / 1000, nodes: new Map() };
+      }
+      watchInstalls();
+    } catch (err) {
+      e.state = 'error'; e.reason = err.message;
+      failed.push(e);
+      if (/順番待ちがいっぱい|HTTP 429/.test(err.message)) {
+        // 残りは送らずに止める（順番待ちが空いたら、もう一度選んで送ってもらう）
+        for (const rest of targets.slice(i + 1)) { rest.state = 'held'; rest.reason = '順番待ちがいっぱいのため送っていません'; held++; }
+        e.state = 'held'; e.reason = '順番待ちがいっぱいのため送っていません'; held++; failed.pop();
+        _uploadRenderList();
+        break;
+      }
+    } finally {
+      _inst.uploading = false;
+    }
+    _uploadRenderList();
+    renderInstallQueue();
   }
+  _inst.uploading = false;
+  // 結果のまとめ。送れなかったものがあれば一覧を残す（もう一度選び直せるように）
+  const notes = [];
+  if (sent) notes.push(`${sent} 本を受け付けました`);
+  if (failed.length) notes.push(`${failed.length} 本は送れませんでした（理由は上の一覧）`);
+  if (held) notes.push(`${held} 本は順番待ちがいっぱいのため送っていません。空いてからもう一度選んでください`);
+  _inst.note = sent && !failed.length && !held ? '' : notes.join('。');
+  if (!failed.length && !held) uploadClear(true);
+  else {
+    document.getElementById('aivmxFile').value = '';
+    btn.disabled = true;   // 残っている一覧は結果の表示用。送り直すときは選び直す
+    btn.textContent = 'インストール';
+  }
+  if (sent) _instRender();
+  else { uploadSetBar(100, { error: true }); uploadShowStatus(_inst.note || 'エラー: 送れませんでした', 'error'); }
 }
 
 // ページを開いたとき: 今の様子を取り込み、見守りを始める（インストールや順番待ちがあれば、その進捗も出る）
